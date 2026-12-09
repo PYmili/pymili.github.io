@@ -2,7 +2,7 @@ name: CI/CD - Test and Deploy GitHub Pages
 
 on:
   push:
-    branches: [astro]
+    branches: [astro, master]
   workflow_dispatch:
 
 permissions:
@@ -80,41 +80,28 @@ jobs:
       - name: Create .nojekyll
         run: touch dist/.nojekyll
 
-      - name: Upload build output
-        uses: actions/upload-artifact@v4
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
         with:
-          name: site-dist
           path: dist
           include-hidden-files: true
-          retention-days: 1
 
   deploy:
-    name: Deploy static files to main
+    name: Deploy to GitHub Pages
     needs: [quality, build-test]
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
-      url: https://pymili.github.io
+      url: ${{ steps.deployment.outputs.page_url }}
     concurrency:
       group: pages
       cancel-in-progress: false
     steps:
-      - name: Download build output
-        uses: actions/download-artifact@v4
-        with:
-          name: site-dist
-          path: dist
-
-      - name: Publish dist to main
-        uses: peaceiris/actions-gh-pages@v4
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./dist
-          publish_branch: main
-          force_orphan: true
-          user_name: github-actions[bot]
-          user_email: github-actions[bot]@users.noreply.github.com
-          commit_message: "deploy: ${{ github.sha }}"
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
