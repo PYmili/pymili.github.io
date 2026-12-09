@@ -86,6 +86,14 @@ jobs:
           path: dist
           include-hidden-files: true
 
+      - name: Upload server deploy artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-dist
+          path: dist
+          include-hidden-files: true
+          retention-days: 1
+
   deploy:
     name: Deploy to GitHub Pages
     needs: [quality, build-test]
@@ -105,3 +113,96 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+  deploy-server:
+    name: Deploy to own server
+    needs: [quality, build-test]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: server-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Download build output
+        uses: actions/download-artifact@v4
+        with:
+          name: site-dist
+          path: dist
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -euo pipefail
+          : "${SSH_PRIVATE_KEY:?SSH_PRIVATE_KEY secret is required}"
+          : "${SSH_HOST:?SSH_HOST secret is required}"
+          : "${SSH_PORT:?SSH_PORT secret is required}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "${SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "SSH_KNOWN_HOSTS not set; using ssh-keyscan (trust on first use)."
+            ssh-keyscan -p "$SSH_PORT" -T 10 "$SSH_HOST" > ~/.ssh/known_hosts
+          fi
+          chmod 644 ~/.ssh/known_hosts
+          test -s ~/.ssh/known_hosts
+
+      - name: Preflight remote target
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          : "${SSH_HOST:?SSH_HOST secret is required}"
+          : "${SSH_USER:?SSH_USER secret is required}"
+          : "${SSH_PORT:?SSH_PORT secret is required}"
+          : "${DEPLOY_PATH:?DEPLOY_PATH secret is required}"
+          case "$DEPLOY_PATH" in
+            /*) ;;
+            *) echo "DEPLOY_PATH must be absolute: $DEPLOY_PATH"; exit 1 ;;
+          esac
+          case "$DEPLOY_PATH" in
+            *..*|*' '*) echo "Unsafe DEPLOY_PATH: $DEPLOY_PATH"; exit 1 ;;
+          esac
+          SSH=(ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes)
+          "${SSH[@]}" "$SSH_USER@$SSH_HOST" "test -d '$DEPLOY_PATH' && test -w '$DEPLOY_PATH'"
+          AVAIL_KB=$("${SSH[@]}" "$SSH_USER@$SSH_HOST" "df -Pk '$DEPLOY_PATH' | awk 'NR==2 {print \$4}'")
+          echo "Available KB on server: $AVAIL_KB"
+          if [ "${AVAIL_KB:-0}" -lt 307200 ]; then
+            echo "Not enough free space (need at least 300 MiB)"
+            exit 1
+          fi
+
+      - name: Sync dist to server
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          rsync -avz --delete-after --chmod=D755,F644 \
+            --exclude='.well-known/' \
+            -e "ssh -i ~/.ssh/deploy_key -p $SSH_PORT -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes" \
+            dist/ "$SSH_USER@$SSH_HOST:$DEPLOY_PATH/"
+
+      - name: Health check
+        env:
+          SITE_HEALTH_URL: ${{ secrets.SITE_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SITE_HEALTH_URL:-}" ]; then
+            curl -fsS --retry 5 --retry-delay 3 --max-time 20 "$SITE_HEALTH_URL" > /dev/null
+            echo "Health check passed: $SITE_HEALTH_URL"
+          else
+            echo "SITE_HEALTH_URL not set; skipping health check."
+          fi
